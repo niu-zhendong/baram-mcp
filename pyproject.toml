@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "baram-mcp"
-version = "0.4.0rc1"
+dynamic = ["version"]
 description = "Local stdio MCP tools for BARAM and single-region OpenFOAM cases"
 readme = "README.md"
 license = "Apache-2.0"
@@ -16,6 +16,9 @@ baram-mcp = "baram_mcp.server:main"
 
 [tool.setuptools]
 packages = ["baram_mcp"]
+
+[tool.setuptools.dynamic]
+version = {attr = "baram_mcp.__version__"}
 
 [tool.setuptools.package-data]
 baram_mcp = ["native_host.ps1"]

@@ -7,6 +7,7 @@ import sys
 
 from . import __version__ as VERSION
 from .loads import crosscheck_loads
+from .mesh_quality import mesh_quality
 from .native import field_summary, native_project, Refused
 from .reader import (TOOLS, VERSIONS, case_dir, coefficients, folder, patches,
                      regular, residuals, status)
@@ -15,6 +16,7 @@ from .runtime import probe
 from .settings import case_settings
 from .trends import force_history
 from .progress import run_progress
+from .windows import iteration_windows
 
 
 def valid(data, schema):
@@ -59,12 +61,18 @@ def toolset(project, native=False, diagnostics=False):
 
     for name, fn in zip(TOOLS, (status, patches, residuals, coefficients)):
         add(name, lambda fn=fn: fn(project), TOOLS[name])
+    add('mesh_quality', lambda: mesh_quality(project),
+        '读取单区域 checkMesh 日志，区分检查失败、来源不符、网格已更新和日志不完整。')
     add('case_settings', lambda: case_settings(project), '读取已导出的求解字典和力监测参考量，提示不支持的设置。')
     add('restart_audit', lambda: restart_audit(project), '逐步核对本机单区稳态日志、残差、监测器与全部分区。')
+    monitor = dict(type='string', pattern=r'^[A-Za-z0-9_+.-]{1,120}$')
+    add('iteration_windows', lambda **kw: iteration_windows(project, **kw),
+        '按监测段比较相邻系数窗口，另列逐步首次初始残差的 P90 和峰值，不判定收敛。',
+        {'window': dict(type='integer', minimum=2, maximum=100, default=20), 'monitor': monitor})
     add('force_history', lambda **kw: force_history(project, **kw),
         '按监测器和参考量串联可比较的逐步系数段，计算末窗口极差和续算变化。',
         {'window': dict(type='integer', minimum=2, maximum=200, default=20),
-         'monitor': dict(type='string', pattern=r'^[A-Za-z0-9_+.-]{1,120}$')})
+         'monitor': monitor})
     add('crosscheck_loads', lambda: crosscheck_loads(project),
         '用单监测器定密度算例的原始总力及总矩复算末步 Cd、Cl、CmPitch。')
     if native:
@@ -74,7 +82,7 @@ def toolset(project, native=False, diagnostics=False):
         if project.suffix.lower() == '.bf':
             add('native_project', lambda: native_project(project),
                 '用本机 BaramFlow 26.3 FileDB 在临时目录读取已保存 HDF5 设置。')
-    add('run_progress', lambda:run_progress(project),
+    add('run_progress', lambda: run_progress(project),
         '仅从日志识别当前或继承的计算进度、完整步、异常和记录归属，不推断进程存活。')
     if diagnostics:
         add('solver_probe', probe,

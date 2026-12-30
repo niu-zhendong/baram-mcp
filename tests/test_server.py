@@ -36,6 +36,7 @@ class Protocol(unittest.TestCase):
     def test_opt_in(self):
         self.start()
         tools = self.rpc('tools/list')['result']['tools']
+        self.assertTrue({'mesh_quality', 'iteration_windows'} <= self.session.methods.keys())
         self.assertTrue(all(t['annotations']['readOnlyHint'] for t in tools))
         self.assertFalse({'native_project','field_summary','solver_probe'} & self.session.methods.keys())
         with patch.object(server, 'probe') as simulation:
@@ -68,7 +69,8 @@ class Protocol(unittest.TestCase):
         self.assertNotIn('structuredContent', result)
         for tool, params in [('case_status', dict(path='../')), ('force_history', dict(window=True)),
                              ('force_history', dict(window=201)), ('force_history', dict(monitor='../case')),
-                             ('solver_probe', {}), ('unknown', {})]:
+                             ('iteration_windows', dict(window=101)), ('iteration_windows', dict(monitor='a/b')),
+                             ('mesh_quality', dict(path='x')), ('solver_probe', {}), ('unknown', {})]:
             self.assertEqual(self.rpc('tools/call', name=tool, arguments=params)['error']['code'],-32602)
 
     def test_immutable(self):

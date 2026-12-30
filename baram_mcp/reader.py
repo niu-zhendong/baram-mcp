@@ -73,6 +73,16 @@ def read(path, limit=2**20, tail=False):
         return raw.decode("utf-8-sig", errors="replace")
 
 
+def decode_log(data: bytes) -> str:
+    """Decode console output only. Keep dictionaries and MCP messages UTF-8."""
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        if os.name == "nt":
+            return data.decode("mbcs", errors="replace")
+        return data.decode("utf-8-sig", errors="replace")
+
+
 def numeric(name):
     return re.fullmatch(NUM, name) and math.isfinite(float(name))
 

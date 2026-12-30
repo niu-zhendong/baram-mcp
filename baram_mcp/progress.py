@@ -3,12 +3,13 @@ from pathlib import Path
 import os
 import re
 
-from .reader import NUM, RESIDUAL, case_dir, folder, inspect, numeric, read, regular
+from .reader import NUM, RESIDUAL, case_dir, decode_log, folder, inspect, numeric, read, regular
 from .restart import _item, _same_path
 from .settings import _dictionary
 
 STATUS = {
     "not_started": "尚无求解日志。",
+    "ambiguous": "存在多个候选求解日志，未选择或混合不同运行的记录。",
     "history": "日志路径与本算例不符，数据仅作历史记录。",
     "unverified": "来源、完整性或标准错误输出需复核。",
     "incomplete": "日志尚未完整结束，无法仅据文件确认进程是否存活。",
@@ -53,12 +54,12 @@ def _snapshot(path):
              "changed": (size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns)}
     # A fatal diagnostic may be the very last bytes before a process dies.
     flags["partial_error"] = bool(_FATAL.search(trailing.decode("utf-8", "replace")))
-    return (head.decode("utf-8-sig", "replace"), complete.decode("utf-8-sig", "replace"), flags)
+    return decode_log(head), decode_log(complete), flags
 
 
-def _last_step(tail, result):
+def _last_step(tail, result, history=None):
     """Do not mix residuals from a new unfinished step with the previous one."""
-    step, residuals, continuity = None, {}, {}
+    step, residuals, continuity, first = None, {}, {}, {}
     for line in tail.splitlines():
         line = line.strip()
         if not line:
@@ -67,7 +68,7 @@ def _last_step(tail, result):
             m = _TIME.fullmatch(line)
             if m:
                 step = result["latest_seen_step"] = int(m[1])
-                residuals, continuity = {}, {}
+                residuals, continuity, first = {}, {}, {}
             elif re.match(r"Time\s*=", line):
                 raise ValueError("expected integer steady step")
         if step is None:
@@ -75,10 +76,13 @@ def _last_step(tail, result):
         m = RESIDUAL.search(line)
         c = _CONTINUITY.search(line)
         done = _DONE.fullmatch(line)
-        if m and len(residuals) < 64:
+        if m:
+            if len(m[1]) > 80 or (m[1] not in residuals and len(residuals) >= 64):
+                raise ValueError("invalid field count or name length")
             if not numeric(m[2]) or not numeric(m[3]) or len(m[4]) > 12:
                 raise OverflowError
-            residuals[m[1][:80]] = dict(initial=float(m[2]), final=float(m[3]), iterations=int(m[4]))
+            first.setdefault(m[1], float(m[2]))
+            residuals[m[1]] = dict(initial=float(m[2]), final=float(m[3]), iterations=int(m[4]))
         elif c:
             if not all(numeric(n) for n in c.groups()):
                 raise OverflowError
@@ -88,23 +92,37 @@ def _last_step(tail, result):
                 raise OverflowError
             result.update(latest_complete_step=step, residuals=residuals, continuity=continuity,
                           execution_s=float(done[1]), clock_s=float(done[2]))
+            if history is not None:
+                if history and history[-1][0] + 1 != step:
+                    history.clear()
+                history.append((step, first))
             step = None
 
 
-def _parse(root, result):
+def _parse(root, result, history=None):
     if not folder(root):
         raise ValueError("unsafe directory")
-    head, tail, out = _snapshot(root / "stdout.log")
-    err_head, err_tail, err = _snapshot(root / "stderr.log")
-    result.update(stdout=out, stderr=err)
+    application = None
     try:
         ctl = _dictionary(read(root / "system/controlDict", 524288))
+        application = ctl.get("application")
         limit = ctl.get("endTime")
         if isinstance(limit, str) and numeric(limit):
             result["end_time"] = float(limit)
         result["stop_at"] = str(ctl.get("stopAt", ""))[:40]
     except (OSError, ValueError):
         pass
+    names = ["stdout.log"]
+    if isinstance(application, str) and re.fullmatch(r"[A-Za-z][A-Za-z0-9_+-]{0,79}", application):
+        names.append("log." + application)
+    candidates = [name for name in names if os.path.lexists(root / name)]
+    result.update(log_candidates=candidates, log_file=None)
+    if len(candidates) > 1:
+        return "ambiguous"
+    name = candidates[0] if candidates else "stdout.log"
+    head, tail, out = _snapshot(root / name)
+    err_head, err_tail, err = _snapshot(root / "stderr.log")
+    result.update(stdout=out, stderr=err, log_file=name if candidates else None)
     header = head + "\n" + tail
     source, build = _item(header, "Case"), _item(header, "Build")
     belongs = bool(source and _same_path(source, root))
@@ -117,7 +135,7 @@ def _parse(root, result):
                   n_procs=count, fatal=any(_FATAL.search(t) for t in (header, err_head, err_tail))
                   or out.get("partial_error", False) or err.get("partial_error", False))
     try:
-        _last_step(tail, result)
+        _last_step(tail, result, history)
     except OverflowError:
         result["fatal"] = True
     done, seen = result["latest_complete_step"], result["latest_seen_step"]
@@ -142,11 +160,15 @@ def _parse(root, result):
 
 
 def run_progress(project: Path) -> dict:
+    return _progress(project)
+
+
+def _progress(project, history=None):
     result = dict(start_step=None, latest_complete_step=None, latest_seen_step=None,
                   belongs_to_case=False, normal_end=False, fatal=False, end_marker_seen=False,
                   build=None, residuals={}, continuity={}, execution_s=None, clock_s=None, end_time=None)
     try:
-        state = _parse(case_dir(project), result)
+        state = _parse(case_dir(project), result, history)
     except (OSError, ValueError):
         state = "unreadable"
     result.update(status=state, status_text=STATUS[state],

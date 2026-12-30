@@ -46,16 +46,25 @@ python -m baram_mcp --case "D:\CFD\example.bf"
 | 基础工具 | 读取内容 |
 | --- | --- |
 | `case_status` | 应用名称、网格文件、分区数量、时间目录和初场 |
+| `mesh_quality` | checkMesh 记录的网格规模、非正交角、偏斜度、检查失败数和日志归属 |
 | `mesh_patches` | 单区域 ASCII 边界名称、类型和面数 |
 | `case_settings` | 显式求解设置、残差阈值、物性和参考量 |
 | `run_progress` | 日志中的起点、最后完整步、连续性误差、异常和结束状态 |
 | `solver_residuals` | 日志和 solverInfo 中的方程残差及迭代数 |
 | `force_coeffs` | 各段系数文件的最后完整行与短窗口极差 |
 | `force_history` | 参考量一致且步序连续的监测段、续算增量和波动 |
+| `iteration_windows` | 相邻窗口的系数均值、漂移和波动，以及逐步首次初始残差的 P90 与峰值 |
 | `restart_audit` | 日志路径、分区、保存步、监测器和场文件结构 |
 | `crosscheck_loads` | 总力、总矩投影，及其与 Cd、Cl、CmPitch 的差异 |
 
-`force_history` 支持可选参数 `window`（2 到 200）和 `monitor`（监测器名）。其余基础工具无需参数。示例调用参数为 `{"window": 50, "monitor": "wing"}`。工具调用不能指定其他文件路径。
+`force_history` 和 `iteration_windows` 支持可选参数 `window` 和 `monitor`。其余基础工具无需参数。工具调用不能指定其他文件路径。
+
+### 核对网格和迭代趋势
+
+1. 调用 `mesh_quality`。工具读取算例目录下唯一的 `log.checkMesh` 或 `checkMesh.log`，上限为 2 MiB。`finished` 要求单区域、串行、单时间段，日志中有 `Mesh OK` 和 `End`，且常量网格文件存在、非空、未晚于日志。`history` 表示路径不符，`stale` 表示网格或检查字典更新过。该工具不运行 checkMesh，也无法据此确认边界层分辨率或网格无关性。
+2. 调用 `run_progress` 核对日志归属和完整步。`force_history` 的窗口长度为 2 到 200，默认 20。它可显示逐步记录及续算分段原因。
+3. 调用 `iteration_windows`，例如传入 `{"window": 20, "monitor": "wing"}`。窗口长度为 2 到 100，默认 20。每个监测段需要连续 40 步才能比较两个 20 步窗口。`delta` 为后窗均值减前窗均值，`absolute_drift` 是其绝对值，`peak_to_peak` 为后窗极差。支持有符号或过零的系数，不使用固定收敛阈值。
+4. 同一工具另列最近一个窗口的残差。逐步取每个场第一次求解的初始残差，按从小到大第 ⌈0.9 × 窗口长度⌉ 项计算 P90。只统计每步都出现的场，跳过未完成步。查看 `log_status`、`warnings` 与 `same_end_step`，确认记录可比。步号相同仍需核对运行来源及工况。
 
 ## Windows 原生读取与诊断
 
@@ -74,7 +83,7 @@ python -m baram_mcp --case "D:\CFD\example.bf"
 ## 结果解释与限制
 
 - 基础解析仅读取字典中的显式值，跳过预处理指令、变量及不支持的结构。字典解析警告会体现在返回值中。
-- 进度工具读取 `stdout.log` 和 `stderr.log`。复制工程后，原日志的 Case 路径可能与当前目录不同。此时 `history` 表示历史记录。日志本身不能确认进程是否存活。
+- 进度工具读取 `stdout.log` 或由 `controlDict` 中显式 `application` 指定的 `log.<求解器名>`，另查 `stderr.log`。两个候选同时存在时返回 `ambiguous`。只接受由英文字母开头，后接字母、数字、下划线或正负号的短名称。日志优先按 UTF-8 解码，Windows 上解码失败时再使用系统 ANSI 编码。复制工程后，原日志的 Case 路径可能与当前目录不同。此时 `history` 表示历史记录。日志本身不能确认进程是否存活。
 - 严格续算核验适用于单次、稳态、整数步长为 1、输出完整的 BARAM 日志。它要求两个日志文件、solverInfo、力系数监测和 U、p、p_rgh、T、nut、k、omega 的分区保存记录。其他格式可能无法通过严格检查，仍可分别查看状态与残差。
 - 载荷复核适用于定密度、单一 forceCoeffs 监测器和对应的 `<名称>_forces` 监测器，系数列需依次为 Cd、Cl 和 CmPitch。归一化和投影一致只说明记录相符。仍应单独检查残差、气动力波动与网格敏感性。
 - 服务使用换行分隔的 JSON-RPC，单请求不超过 64 KiB。只在可信机器上绑定所需目录。MCP 的响应会包含工程设置、检测到的名称和计算结果，连接外部客户端前请确认数据共享范围。

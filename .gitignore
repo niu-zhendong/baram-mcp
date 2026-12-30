@@ -26,3 +26,19 @@ postProcessing/
 work/
 outputs/
 *.local.*
+# Project geometry, native archives and solver working files
+*.stl
+*.step
+*.stp
+*.f3d
+*.3mf
+*.brep
+*.iges
+*.igs
+*.obj
+*.vtk
+*.vtp
+*.vtu
+*.foam.gz
+log.*
+constant/polyMesh/
