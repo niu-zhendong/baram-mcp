@@ -16,6 +16,9 @@ from .reader import folder, read, regular
 ID = re.compile(r'[a-f0-9]{24}')
 VERSION = 1
 HEARTBEAT_TIMEOUT = 35
+ANGLE_RANGE = (-10, 15)
+SPEED_RANGE = (5, 40)
+MAX_POINTS = 12
 
 
 class _Busy(Refused):
@@ -91,11 +94,11 @@ def lock(path, *, check=False):
 
 
 def grid(angles,speeds):
-    for vals,lo,hi in ((angles,-10,15),(speeds,5,40)):
-        require(type(vals) is list and 1<=len(vals)<=12 and
+    for vals,lo,hi in ((angles, *ANGLE_RANGE), (speeds, *SPEED_RANGE)):
+        require(type(vals) is list and 1 <= len(vals) <= MAX_POINTS and
                 all(type(x) in (int,float) and lo<=x<=hi and round(x,3)==x for x in vals)
                 and len(set(vals))==len(vals),'工况超出范围、重复或精度超过三位小数。')
-    require(len(angles)*len(speeds)<=12,'单次最多 12 个工况。')
+    require(len(angles) * len(speeds) <= MAX_POINTS, f'单次最多 {MAX_POINTS} 个工况。')
     return dict(angles=[float(a) for a in angles],speeds=[float(v) for v in speeds])
 
 
@@ -176,7 +179,7 @@ class Mailbox:
         out={k:result[k] for k in keys if k in result and type(result[k]) in (str,int,float,bool,type(None))}
         if isinstance(result.get('points'),list):
             out['points']=[]
-            for p in result['points'][:12]:
+            for p in result['points'][:MAX_POINTS]:
                 if not isinstance(p,dict):
                     continue
                 row={k:p[k] for k in ('state','last_step','solver_converged','angle','speed')

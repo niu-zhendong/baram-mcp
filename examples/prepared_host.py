@@ -7,6 +7,7 @@ python -m examples.prepared_host --inputs D:/CFD/input --inspect
 python -m examples.prepared_host --inputs D:/CFD/input --sha256 DIGEST --output D:/CFD/results --resident-root D:/CFD/mail
 """
 import argparse
+from functools import partial
 import hashlib
 import json
 import math
@@ -25,6 +26,7 @@ from baram_mcp.resident import ResidentHost, grid, save
 from baram_mcp.restart import restart_audit
 from baram_mcp.runtime import MPI, SOLVER, environment, probe
 from baram_mcp.settings import _dictionary, _value
+from baram_mcp.supervisor import ResidentSupervisor
 
 NAME = re.compile(r'a(-?\d{1,2}(?:\.\d{1,3})?)_v(\d{1,2}(?:\.\d{1,3})?)')
 MESH = re.compile(r'(?:processor[0-7]/)?constant/polyMesh/(?:boundary|faces|neighbour|owner|points|'
@@ -78,6 +80,18 @@ def literal(path, allow_libs=False):
     return cfg
 
 
+def partition_count(case):
+    """Use only the pinned dictionary and the exact local partition set."""
+    count = literal(case / 'system/decomposeParDict').get('numberOfSubdomains')
+    require(isinstance(count, str) and re.fullmatch(r'[2-8]', count),
+            'Only 2 to 8 prepared partitions are supported.')
+    expected = {f'processor{i}' for i in range(int(count))}
+    actual = {p.name for p in case.iterdir() if p.name.startswith('processor')}
+    require(actual == expected and all(folder(case / name) for name in expected),
+            'Partition directories disagree with numberOfSubdomains.')
+    return int(count)
+
+
 def check_case(case, angle, speed):
     for key in scan(case):
         if INPUT.fullmatch(key) and key!='system/controlDict':
@@ -86,9 +100,9 @@ def check_case(case, angle, speed):
     require(ctl.get('application')=='buoyantSimpleNFoam' and ctl.get('startFrom')=='latestTime'
             and ctl.get('startTime')=='0' and ctl.get('stopAt')=='endTime'
             and ctl.get('runTimeModifiable')=='yes' and ctl.get('deltaT')=='1'
-            and 1<=int(ctl['endTime'])<=100000 and
-            literal(case/'system/decomposeParDict')['numberOfSubdomains']=='8',
-            'Expected a modifiable eight-partition steady case starting at zero.')
+            and 1<=int(ctl['endTime'])<=100000,
+            'Expected a modifiable steady case starting at zero.')
+    ranks = partition_count(case)
     require(len(STOP.findall((case/'system/controlDict').read_bytes()))==1, 'No unique stop directive.')
     funcs = list(ctl['functions'].values())
     require(sorted(f['type'] for f in funcs)==['forceCoeffs','forces','solverInfo'],
@@ -100,7 +114,7 @@ def check_case(case, angle, speed):
     require(math.isclose(float(coeff['magUInf']),speed,rel_tol=1e-6)
             and matches(_value(coeff['dragDir']),axis)
             and matches(_value(coeff['liftDir']),(-axis[1],axis[0],0.)), 'Force axes disagree.')
-    for i in range(8):
+    for i in range(ranks):
         part=case/f'processor{i}'
         u=literal(part/'0/U')
         val=u['internalField']
@@ -108,6 +122,7 @@ def check_case(case, angle, speed):
                 and all((part/'constant/polyMesh'/f).is_file() for f in ('points','boundary','faces','owner','neighbour'))
                 and all((part/'0'/f).is_file() for f in ('k','omega','p','p_rgh','T','nut')),
                 'Initial fields, mesh or speed disagree with the template.')
+    return ranks
 
 
 def write_now(case, pin):
@@ -125,13 +140,13 @@ def write_now(case, pin):
         tmp.unlink(missing_ok=True)
 
 
-def verified(case):
+def verified(case, ranks):
     audit=restart_audit(case)
     log=run_progress(case)
     loads=crosscheck_loads(case)
     step=log.get('latest_complete_step')
     require(audit.get('run_verified') and audit.get('solver_reported_convergence')
-            and audit.get('start_time')==0 and audit.get('n_procs')==audit.get('processor_count')==8
+            and audit.get('start_time')==0 and audit.get('n_procs')==audit.get('processor_count')==ranks
             and log.get('normal_end') and step and step==audit.get('new_steps')==audit.get('latest_time')
             and loads.get('matched') and loads.get('segment')==0 and loads.get('time')==step,
             'Incomplete result, non-convergence or load mismatch.')
@@ -139,41 +154,44 @@ def verified(case):
 
 
 def callback(index, output):
-    def solve(angle, speed, cancelled):
-        require((angle,speed) in index, 'No reviewed input for these parameters.')
-        src,pins=index[angle,speed]
-        directory(output)
-        case=output/(src.name+'_'+secrets.token_hex(8))
-        case.mkdir(exist_ok=False)
-        for key,expected in pins.items():
-            require(copy_digest(src/key,case/key)==expected,'Source changed after review.')
-        check_case(case,angle,speed)
-        require({k:copy_digest(case/k) for k in scan(case)}==pins, 'Staged input changed.')
-        if cancelled():
-            return {}
-        sent=False
-        with (case/'stdout.log').open('xb') as out, (case/'stderr.log').open('xb') as err:
-            proc=subprocess.Popen([str(MPI),'-n','8',str(SOLVER),'-parallel'],cwd=case,env=environment(),
-                                  stdin=subprocess.DEVNULL,stdout=out,stderr=err,shell=False,
-                                  creationflags=subprocess.CREATE_NO_WINDOW)
-        try:
-            while proc.poll() is None:
-                if not sent and cancelled():
-                    sent=True
-                    write_now(case,pins['system/controlDict'])
-                try:
-                    proc.wait(timeout=.5)
-                except subprocess.TimeoutExpired:
-                    pass
-        finally:
-            proc.wait()
-        if sent:
-            return {}
-        require(proc.returncode==0,'Solver failed.')
-        result=verified(case)
-        save(case/'validation.json',dict(result,input_sha256=digest(pins),angle=angle,speed=speed))
-        return result
-    return solve
+    """Bind the reviewed local inputs without a closure, for spawn compatibility."""
+    return partial(_solve, index, output)
+
+
+def _solve(index, output, angle, speed, cancelled):
+    require((angle,speed) in index, 'No reviewed input for these parameters.')
+    src,pins=index[angle,speed]
+    directory(output)
+    case=output/(src.name+'_'+secrets.token_hex(8))
+    case.mkdir(exist_ok=False)
+    for key,expected in pins.items():
+        require(copy_digest(src/key,case/key)==expected,'Source changed after review.')
+    ranks = check_case(case,angle,speed)
+    require({k:copy_digest(case/k) for k in scan(case)}==pins, 'Staged input changed.')
+    if cancelled():
+        return {}
+    sent=False
+    with (case/'stdout.log').open('xb') as out, (case/'stderr.log').open('xb') as err:
+        proc=subprocess.Popen([str(MPI),'-n',str(ranks),str(SOLVER),'-parallel'],cwd=case,env=environment(),
+                              stdin=subprocess.DEVNULL,stdout=out,stderr=err,shell=False,
+                              creationflags=subprocess.CREATE_NO_WINDOW)
+    try:
+        while proc.poll() is None:
+            if not sent and cancelled():
+                sent=True
+                write_now(case,pins['system/controlDict'])
+            try:
+                proc.wait(timeout=.5)
+            except subprocess.TimeoutExpired:
+                pass
+    finally:
+        proc.wait()
+    if sent:
+        return {}
+    require(proc.returncode==0,'Solver failed.')
+    result=verified(case, ranks)
+    save(case/'validation.json',dict(result,input_sha256=digest(pins),angle=angle,speed=speed))
+    return result
 
 
 def main():
@@ -181,10 +199,14 @@ def main():
     p.add_argument('--inputs',type=Path,required=True)
     p.add_argument('--output',type=Path)
     p.add_argument('--resident-root',type=Path)
+    p.add_argument('--supervise', action='store_true',
+                   help='Supervise idle host exits only. Never replay pending or active work.')
     mode=p.add_mutually_exclusive_group(required=True)
     mode.add_argument('--inspect',action='store_true')
     mode.add_argument('--sha256')
     args=p.parse_args()
+    if args.inspect and args.supervise:
+        p.error('--supervise requires --sha256')
     index,pin=inventory(args.inputs)
     if args.inspect:
         for (angle,speed),(case,files) in sorted(index.items()):
@@ -200,7 +222,8 @@ def main():
     for path in dirs:
         require(sum(path.resolve().is_relative_to(d.resolve()) for d in dirs)==1,'Directories overlap.')
     require(probe().get('ready'),'BARAM 26.3.0 launch diagnostics failed.')
-    ResidentHost(args.resident_root,callback(index,args.output)).serve()
+    host = ResidentSupervisor if args.supervise else ResidentHost
+    host(args.resident_root, callback(index, args.output)).serve()
 
 
 if __name__=='__main__':

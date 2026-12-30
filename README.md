@@ -137,11 +137,11 @@ if __name__ == "__main__":
     ResidentSupervisor(Path(r"D:\CFD\mailbox"), solve_point).serve()
 ```
 
-监督进程使用 Python 的 `spawn` 方式，回调必须可在子进程中导入。仅当自有子进程异常退出、上次心跳仍有效且空闲、回执可核实并且没有待处理请求时，才分别等待 1、5、15 秒重试，每次 `serve` 最多重试三次。心跳超时不会触发强杀或重复计算。监督进程本身需要保持运行。该接口不设置登录自启。下面的预制工况示例使用闭包，继续使用 `ResidentHost`。
+监督进程使用 Python 的 `spawn` 方式，回调必须可在子进程中导入。仅当自有子进程异常退出、上次心跳仍有效且空闲、回执可核实并且没有待处理请求时，才分别等待 1、5、15 秒重试，每次 `serve` 最多重试三次。心跳超时不会触发强杀或重复计算。监督进程本身需要保持运行。该接口不设置登录自启。下面的预制工况示例支持 `--supervise`。
 
 ## Windows 预制工况自动批算
 
-仓库的 [examples/prepared_host.py](examples/prepared_host.py) 给出了完整求解回调。仅处理用户已在本机准备、审核并固定摘要的工况，未提供的参数组合不会启动求解。适用范围为 BARAM 26.3.0、buoyantSimpleNFoam、八分区、单区域、定密度、稳态、零步初始场、单组 forces 和 forceCoeffs 及 solverInfo。每个工况要有独立网格及 U、p、p_rgh、T、nut、k、omega 等初场。
+仓库的 [examples/prepared_host.py](examples/prepared_host.py) 给出了完整求解回调。仅处理用户已在本机准备、审核并固定摘要的工况，未提供的参数组合不会启动求解。适用范围为 BARAM 26.3.0、buoyantSimpleNFoam、2 至 8 分区、单区域、定密度、稳态、零步初始场、单组 forces 和 forceCoeffs 及 solverInfo。每个工况要有独立网格及 U、p、p_rgh、T、nut、k、omega 等初场。
 
 1. 将可信的 OpenFOAM 工况目录按 `a<角度>_v<速度>` 命名，例如 `a-2_v10` 和 `a0_v10`。输入目录只放这些工况。请自行确认边界、湍流初值和力系数参考量。求解字典和原生软件可调用外部组件，只在自己的可信输入上运行。
 2. 创建互相独立、只允许自己写入的本机输入、输出、通信目录。以下命令从源码仓库根目录运行，示例脚本不随 wheel 安装。
@@ -151,6 +151,8 @@ if __name__ == "__main__":
 python -m examples.prepared_host --inputs D:/CFD/inputs --inspect
 python -m examples.prepared_host --inputs D:/CFD/inputs --sha256 "替换为已核准的摘要" --output D:/CFD/results --resident-root D:/CFD/mailbox
 ~~~
+
+如需监督模式，在第二条命令末尾加上 `--supervise`。此参数不能与 `--inspect` 同用。每个工况的并行进程数取自已核准的 `system/decomposeParDict`。分区目录必须从 `processor0` 开始连续编号，且数量与 `numberOfSubdomains` 一致。客户端无法指定进程数或更换求解器。
 
 客户端与宿主使用相同的通信目录。宿主串行创建独立副本并运行固定的 MS-MPI 命令，核对进程退出、日志、保存步、分区和载荷。未收敛或校验失败时停止后续点。协作停止通过 controlDict 中的 writeNow 请求完成。宿主不设置登录自启。公开版不含任何用户工程、项目专有阈值清单或自动修改系统设置的脚本。
 
