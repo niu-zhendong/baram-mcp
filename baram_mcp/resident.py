@@ -2,6 +2,7 @@
 from contextlib import contextmanager
 from pathlib import Path
 import json
+import math
 import os
 import re
 import secrets
@@ -14,24 +15,35 @@ from .reader import folder, read, regular
 
 ID = re.compile(r'[a-f0-9]{24}')
 VERSION = 1
+HEARTBEAT_TIMEOUT = 35
+
+
+class _Busy(Refused):
+    """Distinguish OS lock contention from a malformed lock file."""
+
+
+def _transient(exc):
+    # On Windows a reader can briefly prevent replacement of the previous record.
+    return getattr(exc, 'winerror', None) in (5, 32, 33)
 
 
 def save(path, obj):
     require(folder(path.parent) and (not os.path.lexists(path) or regular(path)), '记录路径无效。')
     encoded=json.dumps(obj,ensure_ascii=False,allow_nan=False,indent=2).encode()
     require(len(encoded)<=98304, '记录过大。')
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as f:
-        tmp=Path(f.name)
+    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
+    tmp = Path(stream.name)
     try:
-        tmp.write_bytes(encoded)
-        for attempt in range(6):
+        with stream:
+            stream.write(encoded)
+        for delay in (.015, .035, .08, .15, .30, .50, None):
             try:
-                os.replace(tmp,path)
-                break
-            except PermissionError:
-                if attempt == 5:
+                os.replace(tmp, path)
+                return
+            except OSError as exc:
+                if delay is None or not _transient(exc):
                     raise
-                time.sleep(0.025)
+                time.sleep(delay)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -71,7 +83,7 @@ def lock(path, *, check=False):
         try:
             take()
         except (BlockingIOError,PermissionError):
-            raise Refused('本机服务或请求槽已被占用。') from None
+            raise _Busy('本机服务或请求槽已被占用。') from None
         try:
             yield
         finally:
@@ -87,6 +99,20 @@ def grid(angles,speeds):
     return dict(angles=[float(a) for a in angles],speeds=[float(v) for v in speeds])
 
 
+def _health(data):
+    """Validate a recorded session before checking ownership of its lock."""
+    stamp = data.get('timestamp')
+    if (type(data.get('version')) is not int or data['version'] != VERSION
+            or not isinstance(data.get('session'), str) or not ID.fullmatch(data['session'])
+            or not isinstance(data.get('phase'), str) or type(stamp) not in (int, float)
+            or (type(stamp) is float and not math.isfinite(stamp))):
+        return 'invalid'
+    if data['phase'] == 'offline':
+        return 'offline'
+    now = time.time()
+    return 'fresh' if now - HEARTBEAT_TIMEOUT <= stamp <= now + 2 else 'stale'
+
+
 class Mailbox:
     def __init__(self,root):
         self.root=Path(root)
@@ -95,29 +121,36 @@ class Mailbox:
 
     def _status(self):
         path=self.root/'host.json'
-        if not regular(path):
-            return dict(online=False,ready=False,phase='not_started')
-        data=doc(path)
-        now=time.time()
-        stamp=data.get('timestamp')
-        valid=(type(stamp) in (float,int) and -2 <= now-stamp <= 35
-               and data.get('version')==VERSION and data.get('phase')!='offline')
-        valid=bool(valid and isinstance(data.get('session'),str) and ID.fullmatch(data['session'])
-                   and regular(self.root/'owner.lock'))
-        if valid:
+        if not os.path.lexists(path):
+            return dict(online=False, ready=False, phase='not_started', health='not_started')
+        try:
+            data = doc(path)
+        except Refused:
+            data = {}
+        health = _health(data)
+        if health == 'invalid':
+            return dict(online=False, ready=False, phase='invalid', health=health)
+        if health == 'fresh':
+            health = 'unowned'
             try:
-                with lock(self.root/'owner.lock',check=True):
-                    valid=False
-            except Refused:
+                with lock(self.root/'owner.lock', check=True):
+                    pass
+            except _Busy:
+                health = 'online'
+            except (Refused, OSError):
                 pass
-        data.update(online=valid,ready=bool(valid and data.get('phase')=='idle' and
-                    isinstance(data.get('probe'),dict) and data['probe'].get('ready') is True and not os.path.lexists(self.root/'request.json')))
+        online = health == 'online'
+        ready = (online and data['phase'] == 'idle' and data.get('active') is None
+                 and isinstance(data.get('probe'), dict) and data['probe'].get('ready') is True
+                 and not os.path.lexists(self.root/'request.json'))
+        data.update(online=online, ready=ready, health=health)
         return data
 
     def status(self):
         # Keep host secrets, file names and raw environment diagnostics out of MCP.
         data=self._status()
-        fields=('online','ready','phase','version','active','last_request','timestamp','login_start')
+        fields=('online','ready','phase','version','active','last_request','timestamp','login_start',
+                'health','heartbeat_delays')
         return {k:data[k] for k in fields if k in data and type(data[k]) in (str,int,float,bool,type(None))}
 
     def submit(self,angles,speeds,confirm):
@@ -156,9 +189,11 @@ class Mailbox:
 
     def cancel(self,request_id,confirm):
         require(confirm is True and isinstance(request_id,str) and ID.fullmatch(request_id),'请求无效。')
-        host=self._status()
-        require(host['online'] and host.get('active')==request_id,'只允许停止当前运行的请求。')
-        save(self.root/'cancel.json',dict(session=host['session'],request_id=request_id))
+        with lock(self.root/'client.lock'):
+            host=self._status()
+            require(host['online'] and host.get('phase') in ('accepted', 'running')
+                    and host.get('active')==request_id,'只允许停止当前运行的请求。')
+            save(self.root/'cancel.json',dict(session=host['session'],request_id=request_id))
         return dict(requested=True,request_id=request_id,stopped=False)
 
     def decode(self,payload,session):
@@ -180,16 +215,31 @@ class ResidentHost:
         self.session = secrets.token_hex(12)
         self.guard = threading.Lock()
         self.heartbeat_stop = threading.Event()
+        self.heartbeat_error = None
         self.state = dict(phase='idle',active=None,session=self.session,version=VERSION,probe={'ready':True})
 
     def _update(self, **kw):
         with self.guard:
-            self.state.update(kw,timestamp=time.time())
-            save(self.root/'host.json',self.state)
+            updated = dict(self.state, **kw, timestamp=time.time())
+            save(self.root/'host.json', updated)
+            self.state = updated
+
+    def _pulse(self):
+        # Only a periodic pulse may be skipped. A failed transition must propagate.
+        try:
+            self._update()
+        except OSError as exc:
+            if not _transient(exc):
+                raise
+            with self.guard:
+                self.state['heartbeat_delays'] = self.state.get('heartbeat_delays', 0) + 1
 
     def _heart(self):
-        while not self.heartbeat_stop.wait(10):
-            self._update()
+        try:
+            while not self.heartbeat_stop.wait(10):
+                self._pulse()
+        except Exception as exc:
+            self.heartbeat_error = exc
 
     def _accept(self, stop):
         slot = self.root/'request.json'
@@ -213,18 +263,24 @@ class ResidentHost:
             self._update(phase=phase)
         def cancelled():
             target = self.root/'cancel.json'
-            return stop.is_set() or (regular(target) and doc(target)==dict(session=self.session,request_id=ident))
+            return (self.heartbeat_error is not None or stop.is_set()
+                    or (regular(target) and doc(target)==dict(session=self.session,request_id=ident)))
+        def interrupted(phase):
+            if self.heartbeat_error is not None:
+                write('needs_review', points=points, error_type='HeartbeatError')
+            else:
+                write(phase, points=points)
         points = []
         try:
             write('running', count=len(args['angles'])*len(args['speeds']))
             for speed in args['speeds']:
                 for angle in args['angles']:
                     if cancelled():
-                        write('cancelled',points=points)
+                        interrupted('cancelled')
                         return
                     result = self.callback(angle, speed, cancelled)
                     if cancelled():
-                        write('stopped',points=points)
+                        interrupted('stopped')
                         return
                     require(isinstance(result,dict),'回调应返回对象。')
                     approved = {}
@@ -246,20 +302,25 @@ class ResidentHost:
             write('completed',points=points)
         except Exception as exc:
             record.pop('points',None)
-            write('needs_review',error_type=type(exc).__name__)
+            kind = 'HeartbeatError' if self.heartbeat_error is not None else type(exc).__name__
+            write('needs_review',error_type=kind)
         finally:
-            self._update(phase='idle',active=None)
+            if self.heartbeat_error is None:
+                self._update(phase='idle',active=None)
 
     def serve(self, stop=None, interval=0.5):
         """Call once in a trusted host process. The callback should poll cancelled during each solve."""
         stop = stop or threading.Event()
         require(0.01<=interval<=5,'轮询周期超出范围。')
         with lock(self.root/'owner.lock'):
+            require(not self.heartbeat_stop.is_set(), '宿主已退出，请新建实例。')
             self._update()
             heartbeat = threading.Thread(target=self._heart,daemon=True)
             heartbeat.start()
             try:
                 while not stop.wait(interval):
+                    if self.heartbeat_error is not None:
+                        raise self.heartbeat_error
                     self._accept(stop)
             finally:
                 self.heartbeat_stop.set()

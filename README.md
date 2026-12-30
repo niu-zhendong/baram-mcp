@@ -124,6 +124,21 @@ if __name__ == "__main__":
 
 `serve(stop=event)` 接受 `threading.Event` 实例。停止时设置该事件，宿主通过回调的 `cancelled()` 发出协作停止信号。若回调不检查该信号，宿主将等待回调返回。宿主异常退出后不会自动重放任务。
 
+### 宿主健康状态与可选的异常恢复
+
+`resident_status` 的 `phase` 表示最后记录的阶段，`health` 区分尚未启动（`not_started`）、在线（`online`）、心跳过期（`stale`）、未确认锁归属（`unowned`）、已退出（`offline`）与记录无效（`invalid`）。宿主每 10 秒尝试刷新心跳，超过 35 秒未刷新时拒绝新请求。Windows 遇到短暂文件共享冲突会有限重试，仍未写入的定时心跳计入 `heartbeat_delays`。状态切换写入失败会报错。
+
+若需空闲异常退出后的自动恢复，可以在上例中保留模块顶层的 `solve_point` 定义，将启动部分换成以下代码。
+
+```python
+from baram_mcp.supervisor import ResidentSupervisor
+
+if __name__ == "__main__":
+    ResidentSupervisor(Path(r"D:\CFD\mailbox"), solve_point).serve()
+```
+
+监督进程使用 Python 的 `spawn` 方式，回调必须可在子进程中导入。仅当自有子进程异常退出、上次心跳仍有效且空闲、回执可核实并且没有待处理请求时，才分别等待 1、5、15 秒重试，每次 `serve` 最多重试三次。心跳超时不会触发强杀或重复计算。监督进程本身需要保持运行。该接口不设置登录自启。下面的预制工况示例使用闭包，继续使用 `ResidentHost`。
+
 ## Windows 预制工况自动批算
 
 仓库的 [examples/prepared_host.py](examples/prepared_host.py) 给出了完整求解回调。仅处理用户已在本机准备、审核并固定摘要的工况，未提供的参数组合不会启动求解。适用范围为 BARAM 26.3.0、buoyantSimpleNFoam、八分区、单区域、定密度、稳态、零步初始场、单组 forces 和 forceCoeffs 及 solverInfo。每个工况要有独立网格及 U、p、p_rgh、T、nut、k、omega 等初场。

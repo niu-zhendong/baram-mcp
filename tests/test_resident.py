@@ -4,9 +4,10 @@ from tempfile import TemporaryDirectory
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from baram_mcp.native import Refused
-from baram_mcp.resident import Mailbox, ResidentHost, grid, save
+from baram_mcp.resident import Mailbox, ResidentHost, doc, grid, lock, save
 from baram_mcp.server import parse
 
 
@@ -98,3 +99,98 @@ class ResidentTests(unittest.TestCase):
         save(self.bus/(msg['request_id']+'.json'),msg)
         with self.assertRaises(Refused):
             self.mail.decode(msg,msg['session'])
+
+    def test_liveness(self):
+        record = self.bus/'host.json'
+        host = ResidentHost(self.bus, dict)
+        base = dict(host.state, timestamp=time.time(), supervisor_attempt='not-exported')
+        self.assertEqual(self.mail.status()['health'], 'not_started')
+        self.assertEqual(list(self.bus.iterdir()), [])
+        save(record, base)
+        self.assertEqual(self.mail.status()['health'], 'unowned')
+        self.assertFalse((self.bus/'owner.lock').exists())
+        with lock(self.bus/'owner.lock'):
+            self.assertTrue(self.mail.status()['ready'])
+            self.assertNotIn('supervisor_attempt', self.mail.status())
+            for changes, expected in ((dict(timestamp=0), 'stale'), (dict(phase='offline'), 'offline'),
+                                      (dict(session='invalid'), 'invalid'), (dict(version=True), 'invalid')):
+                with self.subTest(changes=changes):
+                    save(record, dict(base, **changes))
+                    result = self.mail.status()
+                    self.assertFalse(result['online'] or result['ready'])
+                    self.assertEqual(result['health'], expected)
+                    with self.assertRaises(Refused):
+                        self.mail.submit([1], [10], True)
+        record.write_bytes(b'not json')
+        self.assertEqual(self.mail.status()['health'], 'invalid')
+
+    def test_invalid_lock_is_not_an_owner(self):
+        host = ResidentHost(self.bus, dict)
+        host._update()
+        (self.bus/'owner.lock').mkdir()
+        self.assertFalse(self.mail.status()['online'])
+
+    def test_pulse_only(self):
+        record = self.bus/'host.json'
+        host = ResidentHost(self.bus, dict)
+        host._update()
+        before = doc(record)
+        exc = OSError('shared')
+        with patch('baram_mcp.resident.save', side_effect=exc):
+            for code in (5, 32, 33):
+                exc.winerror = code
+                host._pulse()
+                self.assertEqual(host.state['timestamp'], before['timestamp'])
+                self.assertEqual(doc(record), before)
+                with self.assertRaises(OSError):
+                    host._update(phase='running')
+            exc.winerror = 112
+            with self.assertRaises(OSError):
+                host._pulse()
+        host._pulse()
+        self.assertEqual(doc(record)['heartbeat_delays'], 3)
+        self.assertEqual(doc(record)['phase'], 'idle')
+
+    def test_atomic_retry(self):
+        exc = OSError('sharing violation')
+        exc.winerror = 33
+        with patch('baram_mcp.resident.time.sleep'), patch(
+                'baram_mcp.resident.os.replace', side_effect=exc) as replace:
+            with self.assertRaises(OSError):
+                save(self.bus/'host.json', {})
+            self.assertGreater(replace.call_count, 1)
+            self.assertLess(replace.call_count, 10)
+            self.assertEqual(list(self.bus.iterdir()), [])
+            replace.reset_mock()
+            exc.winerror = 112
+            with self.assertRaises(OSError):
+                save(self.bus/'host.json', {})
+            replace.assert_called_once()
+
+    def test_heartbeat_error_is_not_user_cancellation(self):
+        calls = []
+        def simulate(angle, speed, stopped):
+            calls.append(angle)
+            host.heartbeat_error = OSError('storage unavailable')
+            self.assertTrue(stopped())
+            return {}
+        host = ResidentHost(self.bus, simulate)
+        with lock(self.bus/'owner.lock'):
+            host._update()
+            key = self.mail.submit([0, 1], [12], True)['request_id']
+            host._accept(threading.Event())
+            result = self.mail.receipt(key)
+            self.assertEqual(calls, [0])
+            self.assertEqual(result['phase'], 'needs_review')
+            self.assertEqual(result['error_type'], 'HeartbeatError')
+            self.assertFalse(self.mail.status()['ready'])
+
+    def test_saved_cancel_requires_matching_request(self):
+        host = ResidentHost(self.bus, dict)
+        with lock(self.bus/'owner.lock'):
+            host._update(active='a'*24, phase='running')
+            with self.assertRaises(Refused):
+                self.mail.cancel('b'*24, True)
+            with lock(self.bus/'client.lock'), self.assertRaises(Refused):
+                self.mail.cancel('a'*24, True)
+            self.assertFalse((self.bus/'cancel.json').exists())
